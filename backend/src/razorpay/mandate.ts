@@ -33,14 +33,20 @@ function mandateExpireAt(): number {
   return Math.floor(Date.now() / 1000) + 10 * 365 * 24 * 60 * 60;
 }
 
+/** Last 10 digits of an Indian mobile number. Razorpay rejects missing or all-zero numbers. */
+export function razorpayPhone(raw: unknown): string | null {
+  const digits = String(raw ?? "").replace(/\D/g, "");
+  const contact = digits.length >= 10 ? digits.slice(-10) : "";
+  if (!contact || /^0+$/.test(contact)) return null;
+  return contact;
+}
+
 async function loadUserContact(userId: string) {
   const r = await pool.query(`select id, name, phone, email from users where id=$1`, [userId]);
   const user = r.rows[0];
   if (!user) throw new Error("user_not_found");
-  const digits = String(user.phone ?? "").replace(/\D/g, "");
-  let contact = digits.length >= 10 ? digits.slice(-10) : "";
-  // Seeded demo numbers like +910000000000 become 0000000000; Razorpay rejects that.
-  if (!contact || /^0+$/.test(contact)) {
+  const contact = razorpayPhone(user.phone);
+  if (!contact) {
     throw new Error("phone_required_for_razorpay");
   }
   const email = user.email ? String(user.email) : `${user.id.replace(/-/g, "").slice(0, 12)}@financeapp.local`;

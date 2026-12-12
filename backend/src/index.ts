@@ -12,6 +12,7 @@ import { verifyRazorpayWebhook } from "./razorpay/webhook.js";
 import {
   applyRazorpayWebhook,
   createRazorpayRegistrationLink,
+  razorpayPhone,
   syncRazorpayMandate
 } from "./razorpay/mandate.js";
 import { runCollectionsTick, runCollectionsTickForUser } from "./collections/engine.js";
@@ -147,6 +148,12 @@ app.post(
   ),
   async (req, res) => {
     const { name, phone, email, password } = req.body as any;
+    const contact = razorpayPhone(phone);
+    if (!contact) {
+      return res.status(400).json({
+        error: "Add a real 10-digit mobile number. Razorpay needs it to create the Autopay link."
+      });
+    }
     const client = await pool.connect();
     try {
       await client.query("begin");
@@ -154,7 +161,7 @@ app.post(
         `insert into users(name, phone, email, role, status, password_hash)
          values ($1, $2, $3, 'user', 'active', $4)
          returning id, name, phone, email, role, status, created_at`,
-        [name, phone, email ?? null, password ? hashPassword(password) : null]
+        [name, contact, email ?? null, password ? hashPassword(password) : null]
       );
       const user = r.rows[0];
       const biz = await client.query(
@@ -164,11 +171,43 @@ app.post(
       await client.query(`update users set active_business_id=$2 where id=$1`, [user.id, biz.rows[0].id]);
       await client.query("commit");
       res.status(201).json({ user });
-    } catch (e) {
+    } catch (e: any) {
       await client.query("rollback");
+      if (String(e?.code) === "23505") {
+        return res.status(400).json({ error: "That mobile number is already used by another person." });
+      }
       throw e;
     } finally {
       client.release();
+    }
+  }
+);
+
+app.put(
+  "/admin/users/:userId/phone",
+  requireAuth,
+  requireAdmin,
+  validateBody(z.object({ phone: z.string().min(10) })),
+  async (req, res) => {
+    const { userId } = req.params;
+    const contact = razorpayPhone((req.body as { phone: string }).phone);
+    if (!contact) {
+      return res.status(400).json({
+        error: "Add a real 10-digit mobile number. Razorpay needs it to create the Autopay link."
+      });
+    }
+    try {
+      const r = await pool.query(
+        `update users set phone=$2 where id=$1 and role='user' returning id, name, phone`,
+        [userId, contact]
+      );
+      if (!r.rowCount) return res.status(404).json({ error: "user_not_found" });
+      res.json({ user: r.rows[0] });
+    } catch (e: any) {
+      if (String(e?.code) === "23505") {
+        return res.status(400).json({ error: "That mobile number is already used by another person." });
+      }
+      throw e;
     }
   }
 );
@@ -182,7 +221,9 @@ app.post(
       principal_paise: z.number().int().positive(),
       fixed_installment_paise: z.number().int().positive(),
       start_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-      party_name: z.string().min(1).optional()
+      party_name: z.string().min(1).optional(),
+      method: z.enum(["upi", "card"]).optional(),
+      max_amount_rupees: z.number().positive().optional()
     })
   ),
   async (req, res) => {
@@ -192,6 +233,8 @@ app.post(
       fixed_installment_paise: number;
       start_date: string;
       party_name?: string;
+      method?: "upi" | "card";
+      max_amount_rupees?: number;
     };
     const userRes = await pool.query(
       `select id, name, phone, active_business_id from users where id=$1 and role='user'`,
@@ -199,6 +242,11 @@ app.post(
     );
     const user = userRes.rows[0];
     if (!user) return res.status(404).json({ error: "user_not_found" });
+    if (!razorpayPhone(user.phone)) {
+      return res.status(400).json({
+        error: "Add a real 10-digit mobile number on this borrower. Razorpay needs it to create the Autopay link."
+      });
+    }
 
     const scheduleCfg = await pool.query(
       `select autopay_frequency, autopay_day_of_week, autopay_day_of_month
@@ -268,7 +316,36 @@ app.post(
         [loan.rows[0].id, body.principal_paise, body.start_date]
       );
       await client.query("commit");
-      res.status(201).json({ loan: loan.rows[0] });
+      const installmentRupees = body.fixed_installment_paise / 100;
+      const maxRupees = Math.max(body.max_amount_rupees ?? 0, installmentRupees * 5, installmentRupees);
+      let registration_url: string | null = null;
+      let registration_error: string | null = null;
+      if (env.PAYMENTS_MODE === "razorpay") {
+        try {
+          const created = await createRazorpayRegistrationLink({
+            userId,
+            maxAmountPaise: rupeesToPaise(maxRupees),
+            schedule: {
+              frequency,
+              day_of_week: dayOfWeek,
+              day_of_month: dayOfMonth
+            },
+            method: body.method === "card" ? "card" : "upi"
+          });
+          registration_url = created.registration_url;
+        } catch (e: any) {
+          const msg = String(e?.error?.description || e?.message || "registration_link_failed");
+          registration_error = msg.includes("phone_required_for_razorpay") || /contact/i.test(msg)
+            ? "Add a real 10-digit mobile number on this borrower. Razorpay needs it to create the Autopay link."
+            : msg.slice(0, 300);
+        }
+      }
+      res.status(201).json({
+        loan: loan.rows[0],
+        registration_url,
+        registration_error,
+        max_amount_rupees: maxRupees
+      });
     } catch (e) {
       await client.query("rollback");
       throw e;
@@ -371,8 +448,10 @@ app.post(
       res.status(201).json({ ...created, schedule });
     } catch (e: any) {
       const msg = String(e?.error?.description || e?.message || "registration_link_failed");
-      if (msg.includes("phone_required_for_razorpay")) {
-        return res.status(400).json({ error: "phone_required_for_razorpay" });
+      if (msg.includes("phone_required_for_razorpay") || /contact/i.test(msg)) {
+        return res.status(400).json({
+          error: "Add a real 10-digit mobile number on this borrower. Razorpay needs it to create the Autopay link."
+        });
       }
       return res.status(400).json({ error: "registration_link_failed", detail: msg.slice(0, 300) });
     }

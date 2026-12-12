@@ -73,6 +73,7 @@ export function AdminUsersPage() {
   const [linkCap, setLinkCap] = useState(100);
   const [linkMethod, setLinkMethod] = useState<"card" | "upi">("upi");
   const [registrationUrl, setRegistrationUrl] = useState<string | null>(null);
+  const [phoneDraft, setPhoneDraft] = useState("");
   const [loanForm, setLoanForm] = useState({
     principal_rupees: 500,
     installment_rupees: 100,
@@ -101,6 +102,7 @@ export function AdminUsersPage() {
       });
       const latestLink = (r.mandates ?? []).find((m: any) => m.registration_url)?.registration_url ?? null;
       setRegistrationUrl(latestLink);
+      setPhoneDraft(String(u.phone ?? ""));
       const mandateCap = Number((r.mandates ?? [])[0]?.max_amount_paise ?? 0) / 100;
       const loanCaps = ((r as any).loans ?? [])
         .filter((l: any) => l.status === "active")
@@ -368,6 +370,7 @@ export function AdminUsersPage() {
             </div>
             <div className="drawer-body">
               {detailErr ? <div className="card error">Error: {detailErr}</div> : null}
+              {err ? <div className="card error">{err}</div> : null}
               {detail?.user ? (
                 <div className="card compact">
                   <div className="card-title">Profile</div>
@@ -378,7 +381,34 @@ export function AdminUsersPage() {
                     </div>
                     <div className="dl-row">
                       <span className="dl-k">Phone</span>
-                      <span className="dl-v mono">{detail.user.phone ?? "—"}</span>
+                      <span className="dl-v">
+                        <input
+                          value={phoneDraft}
+                          placeholder="10-digit mobile"
+                          onChange={(e) => setPhoneDraft(e.target.value)}
+                        />
+                        <button
+                          type="button"
+                          className="secondary"
+                          style={{ marginTop: 6 }}
+                          onClick={async () => {
+                            if (!selectedUserId) return;
+                            setErr(null);
+                            try {
+                              await request(`/admin/users/${selectedUserId}/phone`, {
+                                method: "PUT",
+                                body: JSON.stringify({ phone: phoneDraft })
+                              });
+                              setRunMsg("Mobile number saved.");
+                              await reloadDetail(selectedUserId);
+                            } catch (e: any) {
+                              setErr(e.message ?? "failed");
+                            }
+                          }}
+                        >
+                          Save mobile number
+                        </button>
+                      </span>
                     </div>
                     <div className="dl-row">
                       <span className="dl-k">Email</span>
@@ -765,15 +795,25 @@ export function AdminUsersPage() {
                     setErr(null);
                     setRunMsg(null);
                     try {
-                      await request(`/admin/users/${selectedUserId}/loans`, {
+                      const created = await request<{
+                        registration_url?: string | null;
+                        registration_error?: string | null;
+                      }>(`/admin/users/${selectedUserId}/loans`, {
                         method: "POST",
                         body: JSON.stringify({
                           principal_paise: Math.round(loanForm.principal_rupees * 100),
                           fixed_installment_paise: Math.round(loanForm.installment_rupees * 100),
-                          start_date: loanForm.start_date
+                          start_date: loanForm.start_date,
+                          method: linkMethod,
+                          max_amount_rupees: Math.max(linkCap, loanForm.installment_rupees * 5)
                         })
                       });
-                      setRunMsg("Loan created. Create the UPI link and send it to the borrower.");
+                      if (created.registration_url) {
+                        setRegistrationUrl(created.registration_url);
+                        setRunMsg("Loan created. Send this Autopay link to the borrower.");
+                      } else {
+                        setRunMsg(created.registration_error ?? "Loan created, but the Autopay link was not created.");
+                      }
                       await reloadDetail(selectedUserId);
                     } catch (e: any) {
                       setErr(e.message ?? "failed");
@@ -782,6 +822,11 @@ export function AdminUsersPage() {
                 >
                   Create loan for this borrower
                 </button>
+                {registrationUrl ? (
+                  <div className="muted mono" style={{ marginTop: 8, wordBreak: "break-all" }}>
+                    Autopay link: {registrationUrl}
+                  </div>
+                ) : null}
                 {!(detail?.loans ?? []).length ? (
                   <div className="muted">No loans</div>
                 ) : (
