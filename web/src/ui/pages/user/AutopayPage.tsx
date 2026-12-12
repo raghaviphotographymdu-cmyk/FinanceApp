@@ -60,7 +60,48 @@ export function AutopayPage() {
     else if (r?.mandate?.day_of_month != null) setDayOfMonth(Number(r.mandate.day_of_month));
   }
 
-  async function refresh() {
+  async function refresh(forBorrowerId?: string) {
+    const id = forBorrowerId ?? borrowerId;
+    if (isAdmin && id) {
+      const [mode, detail] = await Promise.all([
+        request<{ payments_mode?: string }>("/autopay/status"),
+        request<{
+          user: {
+            autopay_frequency?: string | null;
+            autopay_day_of_week?: number | null;
+            autopay_day_of_month?: number | null;
+          };
+          mandates: Array<{
+            status?: string;
+            max_amount_paise?: number;
+            registration_url?: string | null;
+            provider_order_id?: string | null;
+            frequency?: string | null;
+            day_of_week?: number | null;
+            day_of_month?: number | null;
+          }>;
+          attempts: Array<{ status?: string; failure_reason?: string | null; due_on?: string }>;
+        }>(`/admin/users/${id}/detail`)
+      ]);
+      const mandate = detail.mandates?.[0] ?? null;
+      const schedule = detail.user?.autopay_frequency
+        ? {
+            frequency: detail.user.autopay_frequency,
+            day_of_week: detail.user.autopay_day_of_week,
+            day_of_month: detail.user.autopay_day_of_month
+          }
+        : null;
+      setStatus({
+        mandate,
+        schedule,
+        last_attempt: detail.attempts?.[0] ?? null,
+        payments_mode: mode.payments_mode
+      });
+      if (mandate?.max_amount_paise) setMaxRupees(Number(mandate.max_amount_paise) / 100);
+      applySchedule({ schedule, mandate });
+      setRegistrationUrl(mandate?.registration_url ?? null);
+      return;
+    }
     const r = await request<any>("/autopay/status");
     setStatus(r);
     if (r?.mandate?.max_amount_paise) setMaxRupees(Number(r.mandate.max_amount_paise) / 100);
@@ -69,8 +110,10 @@ export function AutopayPage() {
   }
 
   useEffect(() => {
-    refresh().catch((e: unknown) => setErr(e instanceof Error ? e.message : "failed"));
-    if (!isAdmin) return;
+    if (!isAdmin) {
+      refresh().catch((e: unknown) => setErr(e instanceof Error ? e.message : "failed"));
+      return;
+    }
     request<{ users: Array<{ id: string; name: string; phone?: string | null; role: string }> }>("/admin/users")
       .then((r) => {
         const list = r.users.filter((u) => u.role === "user");
@@ -80,6 +123,12 @@ export function AutopayPage() {
       .catch((e: unknown) => setErr(e instanceof Error ? e.message : "failed"));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isAdmin]);
+
+  useEffect(() => {
+    if (!isAdmin || !borrowerId) return;
+    refresh(borrowerId).catch((e: unknown) => setErr(e instanceof Error ? e.message : "failed"));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isAdmin, borrowerId]);
 
   const mandateStatus = status?.mandate?.status as string | undefined;
   const paymentsMode = (status?.payments_mode as string | undefined) ?? "mock";
@@ -318,8 +367,12 @@ export function AutopayPage() {
               setErr(null);
               setSaved(null);
               try {
-                await request("/autopay/schedule", { method: "PUT", body: JSON.stringify(schedulePayload) });
-                setSaved("Schedule saved for this user.");
+                const schedulePath =
+                  isAdmin && selectedBorrower
+                    ? `/admin/users/${selectedBorrower.id}/autopay-schedule`
+                    : "/autopay/schedule";
+                await request(schedulePath, { method: "PUT", body: JSON.stringify(schedulePayload) });
+                setSaved(isAdmin ? "Schedule saved for this borrower." : "Schedule saved for this user.");
                 await refresh();
               } catch (e: unknown) {
                 setErr(e instanceof Error ? e.message : "failed");
@@ -385,27 +438,33 @@ export function AutopayPage() {
                     Copy link
                   </button>
                 ) : null}
-                <button className="secondary" disabled={busy} onClick={() => void startRazorpayRegister()}>
-                  Open Checkout here
-                </button>
+                {isAdmin ? null : (
+                  <button className="secondary" disabled={busy} onClick={() => void startRazorpayRegister()}>
+                    Open Checkout here
+                  </button>
+                )}
               </>
             ) : (
               <button onClick={() => act("/autopay/mock/activate", payload)}>Activate</button>
             )}
-            <button className="secondary" onClick={() => act("/autopay/pause")} disabled={mandateStatus !== "active"}>
-              Pause
-            </button>
-            <button className="secondary" onClick={() => act("/autopay/resume")} disabled={mandateStatus !== "paused"}>
-              Resume
-            </button>
-            <button className="danger" onClick={() => act("/autopay/cancel")}>
-              Cancel
-            </button>
-            {!isRazorpay ? (
-              <button className="secondary" onClick={() => act("/autopay/replace", payload)}>
-                Replace
-              </button>
-            ) : null}
+            {isAdmin ? null : (
+              <>
+                <button className="secondary" onClick={() => act("/autopay/pause")} disabled={mandateStatus !== "active"}>
+                  Pause
+                </button>
+                <button className="secondary" onClick={() => act("/autopay/resume")} disabled={mandateStatus !== "paused"}>
+                  Resume
+                </button>
+                <button className="danger" onClick={() => act("/autopay/cancel")}>
+                  Cancel
+                </button>
+                {!isRazorpay ? (
+                  <button className="secondary" onClick={() => act("/autopay/replace", payload)}>
+                    Replace
+                  </button>
+                ) : null}
+              </>
+            )}
           </div>
           {registrationUrl ? (
             <div className="muted mono" style={{ marginTop: 8, wordBreak: "break-all" }}>
