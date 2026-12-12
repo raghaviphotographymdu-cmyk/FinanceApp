@@ -222,8 +222,12 @@ app.post(
       fixed_installment_paise: z.number().int().positive(),
       start_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
       party_name: z.string().min(1).optional(),
+      phone: z.string().optional(),
       method: z.enum(["upi", "card"]).optional(),
-      max_amount_rupees: z.number().positive().optional()
+      max_amount_rupees: z.number().positive().optional(),
+      frequency: z.enum(["weekly", "monthly"]).optional(),
+      day_of_week: z.number().int().min(0).max(6).optional(),
+      day_of_month: z.number().int().min(1).max(28).optional()
     })
   ),
   async (req, res) => {
@@ -233,8 +237,12 @@ app.post(
       fixed_installment_paise: number;
       start_date: string;
       party_name?: string;
+      phone?: string;
       method?: "upi" | "card";
       max_amount_rupees?: number;
+      frequency?: "weekly" | "monthly";
+      day_of_week?: number;
+      day_of_month?: number;
     };
     const userRes = await pool.query(
       `select id, name, phone, active_business_id from users where id=$1 and role='user'`,
@@ -242,9 +250,43 @@ app.post(
     );
     const user = userRes.rows[0];
     if (!user) return res.status(404).json({ error: "user_not_found" });
+    if (typeof body.phone === "string" && body.phone.trim()) {
+      const contact = razorpayPhone(body.phone);
+      if (!contact) {
+        return res.status(400).json({
+          error: "Add a real 10-digit mobile number. Razorpay needs it to create the Autopay link."
+        });
+      }
+      try {
+        const updated = await pool.query(
+          `update users set phone=$2 where id=$1 and role='user' returning phone`,
+          [userId, contact]
+        );
+        if (!updated.rowCount) return res.status(404).json({ error: "user_not_found" });
+        user.phone = updated.rows[0].phone;
+      } catch (e: any) {
+        if (String(e?.code) === "23505") {
+          return res.status(400).json({ error: "That mobile number is already used by another person." });
+        }
+        throw e;
+      }
+    }
     if (!razorpayPhone(user.phone)) {
       return res.status(400).json({
         error: "Add a real 10-digit mobile number on this borrower. Razorpay needs it to create the Autopay link."
+      });
+    }
+    if (body.frequency === "weekly" || body.frequency === "monthly") {
+      const error = scheduleError({
+        frequency: body.frequency,
+        day_of_week: body.day_of_week,
+        day_of_month: body.day_of_month
+      });
+      if (error) return res.status(400).json({ error });
+      await saveUserAutopaySchedule(userId, {
+        frequency: body.frequency,
+        day_of_week: body.day_of_week,
+        day_of_month: body.day_of_month
       });
     }
 

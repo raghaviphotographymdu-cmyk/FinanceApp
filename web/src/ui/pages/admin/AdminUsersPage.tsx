@@ -764,6 +764,14 @@ export function AdminUsersPage() {
                 <div className="card-title">Loans</div>
                 <div className="form-grid" style={{ marginBottom: 10 }}>
                   <label>
+                    Mobile number
+                    <input
+                      value={phoneDraft}
+                      placeholder="10-digit mobile"
+                      onChange={(e) => setPhoneDraft(e.target.value)}
+                    />
+                  </label>
+                  <label>
                     Principal (₹)
                     <input
                       type="number"
@@ -788,24 +796,43 @@ export function AdminUsersPage() {
                     />
                   </label>
                 </div>
+                <div className="muted" style={{ marginBottom: 8, fontSize: 13 }}>
+                  The Autopay link uses this mobile number. The cap is 5× the installment (₹
+                  {Math.max(loanForm.installment_rupees * 5, loanForm.installment_rupees) || 0}) so a late fee still
+                  fits. Debit day comes from Interest and autopay above.
+                </div>
                 <button
                   type="button"
                   onClick={async () => {
                     if (!selectedUserId) return;
                     setErr(null);
                     setRunMsg(null);
+                    if (drawerEdit.frequency !== "weekly" && drawerEdit.frequency !== "monthly") {
+                      setErr("Choose weekly or monthly under Interest and autopay, then create the loan.");
+                      return;
+                    }
+                    const digits = phoneDraft.replace(/\D/g, "");
+                    if (digits.length < 10 || /^0+$/.test(digits.slice(-10))) {
+                      setErr("Enter this borrower's 10-digit mobile number. The Autopay link uses that number.");
+                      return;
+                    }
                     try {
                       const created = await request<{
                         registration_url?: string | null;
                         registration_error?: string | null;
+                        max_amount_rupees?: number;
                       }>(`/admin/users/${selectedUserId}/loans`, {
                         method: "POST",
                         body: JSON.stringify({
                           principal_paise: Math.round(loanForm.principal_rupees * 100),
                           fixed_installment_paise: Math.round(loanForm.installment_rupees * 100),
                           start_date: loanForm.start_date,
+                          phone: phoneDraft,
                           method: linkMethod,
-                          max_amount_rupees: Math.max(linkCap, loanForm.installment_rupees * 5)
+                          frequency: drawerEdit.frequency,
+                          day_of_week: drawerEdit.day_of_week,
+                          day_of_month: drawerEdit.day_of_month,
+                          max_amount_rupees: Math.max(loanForm.installment_rupees * 5, loanForm.installment_rupees)
                         })
                       });
                       if (created.registration_url) {
@@ -820,7 +847,7 @@ export function AdminUsersPage() {
                     }
                   }}
                 >
-                  Create loan for this borrower
+                  Create loan and Autopay link
                 </button>
                 {registrationUrl ? (
                   <div className="muted mono" style={{ marginTop: 8, wordBreak: "break-all" }}>
