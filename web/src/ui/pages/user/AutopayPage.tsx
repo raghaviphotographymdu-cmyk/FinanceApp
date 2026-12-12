@@ -1,0 +1,394 @@
+import { useEffect, useState } from "react";
+import { useApi } from "../../api/http";
+import { Badge } from "../../components/Badge";
+import { debitDayLabel, formatINRFromPaise } from "../../lib/format";
+
+declare global {
+  interface Window {
+    Razorpay?: new (options: Record<string, unknown>) => { open: () => void };
+  }
+}
+
+function loadRazorpayScript(): Promise<void> {
+  if (window.Razorpay) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const existing = document.querySelector<HTMLScriptElement>('script[data-razorpay="checkout"]');
+    if (existing) {
+      existing.addEventListener("load", () => resolve());
+      existing.addEventListener("error", () => reject(new Error("razorpay_script_failed")));
+      return;
+    }
+    const script = document.createElement("script");
+    script.src = "https://checkout.razorpay.com/v1/checkout.js";
+    script.async = true;
+    script.dataset.razorpay = "checkout";
+    script.onload = () => resolve();
+    script.onerror = () => reject(new Error("razorpay_script_failed"));
+    document.body.appendChild(script);
+  });
+}
+
+export function AutopayPage() {
+  const { request } = useApi();
+  const [status, setStatus] = useState<any>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const [maxRupees, setMaxRupees] = useState(5000);
+  const [frequency, setFrequency] = useState<"weekly" | "monthly">("monthly");
+  const [dayOfWeek, setDayOfWeek] = useState(1);
+  const [dayOfMonth, setDayOfMonth] = useState(5);
+  const [saved, setSaved] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [registrationUrl, setRegistrationUrl] = useState<string | null>(null);
+  const [method, setMethod] = useState<"card" | "upi">("upi");
+
+  function applySchedule(r: any) {
+    const schedule = r?.schedule;
+    const freq = schedule?.frequency ?? r?.mandate?.frequency;
+    if (freq === "weekly" || freq === "monthly") setFrequency(freq);
+    if (schedule?.day_of_week != null) setDayOfWeek(Number(schedule.day_of_week));
+    else if (r?.mandate?.day_of_week != null) setDayOfWeek(Number(r.mandate.day_of_week));
+    if (schedule?.day_of_month != null) setDayOfMonth(Number(schedule.day_of_month));
+    else if (r?.mandate?.day_of_month != null) setDayOfMonth(Number(r.mandate.day_of_month));
+  }
+
+  async function refresh() {
+    const r = await request<any>("/autopay/status");
+    setStatus(r);
+    if (r?.mandate?.max_amount_paise) setMaxRupees(Number(r.mandate.max_amount_paise) / 100);
+    applySchedule(r);
+    setRegistrationUrl(r?.mandate?.registration_url ?? null);
+  }
+
+  useEffect(() => {
+    refresh().catch((e: unknown) => setErr(e instanceof Error ? e.message : "failed"));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const mandateStatus = status?.mandate?.status as string | undefined;
+  const paymentsMode = (status?.payments_mode as string | undefined) ?? "mock";
+  const isRazorpay = paymentsMode === "razorpay";
+  const schedulePayload = {
+    frequency,
+    day_of_week: dayOfWeek,
+    day_of_month: dayOfMonth
+  };
+  const payload = { max_amount_rupees: maxRupees, method, ...schedulePayload };
+
+  async function act(path: string, body?: unknown) {
+    setErr(null);
+    setSaved(null);
+    try {
+      await request(path, { method: "POST", body: body ? JSON.stringify(body) : undefined });
+      await refresh();
+    } catch (e: unknown) {
+      setErr(e instanceof Error ? e.message : "failed");
+    }
+  }
+
+  async function createRegistrationLink() {
+    setErr(null);
+    setSaved(null);
+    setBusy(true);
+    try {
+      const created = await request<{ registration_url: string }>("/autopay/razorpay/registration-link", {
+        method: "POST",
+        body: JSON.stringify(payload)
+      });
+      setRegistrationUrl(created.registration_url);
+      setSaved("Link created. Send it to the borrower on WhatsApp or SMS.");
+      await refresh();
+    } catch (e: unknown) {
+      setErr(e instanceof Error ? e.message : "failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function syncApproval() {
+    setErr(null);
+    setBusy(true);
+    try {
+      const r = await request<{ mandate: any }>("/autopay/razorpay/sync", { method: "POST" });
+      setSaved(
+        r.mandate?.status === "active"
+          ? "Borrower approved. Mandate is active."
+          : "Still waiting for the borrower to approve Autopay."
+      );
+      await refresh();
+    } catch (e: unknown) {
+      setErr(e instanceof Error ? e.message : "failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function startRazorpayRegister() {
+    setErr(null);
+    setSaved(null);
+    setBusy(true);
+    try {
+      await loadRazorpayScript();
+      const started = await request<{
+        checkout: {
+          key_id: string;
+          order_id: string;
+          customer_id: string;
+          name: string;
+          email: string;
+          contact: string;
+          description: string;
+          amount: number;
+          currency: string;
+          recurring: string;
+        };
+        mandate: { id: string };
+      }>("/autopay/razorpay/register", {
+        method: "POST",
+        body: JSON.stringify(payload)
+      });
+
+      if (!window.Razorpay) throw new Error("razorpay_script_missing");
+
+      await new Promise<void>((resolve, reject) => {
+        const rzp = new window.Razorpay!({
+          key: started.checkout.key_id,
+          amount: started.checkout.amount,
+          currency: started.checkout.currency,
+          name: "FinanceApp Autopay",
+          description: started.checkout.description,
+          order_id: started.checkout.order_id,
+          customer_id: started.checkout.customer_id,
+          prefill: {
+            name: started.checkout.name,
+            email: started.checkout.email,
+            contact: started.checkout.contact
+          },
+          recurring: started.checkout.recurring,
+          theme: { color: "#0f766e" },
+          handler: async (response: {
+            razorpay_order_id: string;
+            razorpay_payment_id: string;
+            razorpay_signature: string;
+          }) => {
+            try {
+              await request("/autopay/razorpay/confirm", {
+                method: "POST",
+                body: JSON.stringify(response)
+              });
+              setSaved("UPI Autopay mandate registered.");
+              await refresh();
+              resolve();
+            } catch (e: unknown) {
+              reject(e instanceof Error ? e : new Error("confirm_failed"));
+            }
+          },
+          modal: {
+            ondismiss: () => reject(new Error("checkout_cancelled"))
+          }
+        });
+        rzp.open();
+      });
+    } catch (e: unknown) {
+      const message = e instanceof Error ? e.message : "failed";
+      if (message !== "checkout_cancelled") setErr(message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div>
+      <div className="page-head">
+        <h2>Autopay</h2>
+        <div className="page-actions">
+          {mandateStatus ? (
+            <Badge tone={mandateStatus === "active" ? "success" : "warning"}>{mandateStatus}</Badge>
+          ) : (
+            <Badge tone="warning">not set</Badge>
+          )}
+          <Badge tone="neutral">{isRazorpay ? "Razorpay" : "Mock"}</Badge>
+          <button className="secondary" onClick={() => refresh().catch((e: unknown) => setErr(e instanceof Error ? e.message : "failed"))}>
+            Refresh
+          </button>
+        </div>
+      </div>
+      {err ? <div className="card error">Error: {err}</div> : null}
+      <p className="muted">
+        Debit day and frequency apply to every active loan for this user.
+        {isRazorpay
+          ? " Create a registration link and send it to the borrower. They approve UPI Autopay without logging into this app."
+          : " Mock mode activates a local mandate without UPI approval."}
+      </p>
+
+      <div className="stats" style={{ marginBottom: 12 }}>
+        <div className="stat">
+          <div className="stat-label">Mandate status</div>
+          <div className="stat-value">{mandateStatus ?? "Not set"}</div>
+        </div>
+        <div className="stat">
+          <div className="stat-label">Max debit</div>
+          <div className="stat-value">
+            {status?.mandate?.max_amount_paise ? formatINRFromPaise(Number(status.mandate.max_amount_paise)) : "-"}
+          </div>
+        </div>
+        <div className="stat">
+          <div className="stat-label">Debit day</div>
+          <div className="stat-value" style={{ fontSize: 14 }}>
+            {debitDayLabel(status?.schedule?.frequency, status?.schedule?.day_of_week, status?.schedule?.day_of_month)}
+          </div>
+        </div>
+        <div className="stat">
+          <div className="stat-label">Next debit</div>
+          <div className="stat-value" style={{ fontSize: 14 }}>
+            {status?.next_debit
+              ? `${status.next_debit.due_on} · ${formatINRFromPaise(Number(status.next_debit.amount_paise))}`
+              : "-"}
+          </div>
+        </div>
+      </div>
+
+      <div className="grid">
+        <div className="card">
+          <div className="card-title">Schedule</div>
+          <div className="form-grid" style={{ gridTemplateColumns: "1fr 1fr" }}>
+            <label>
+              Frequency
+              <select value={frequency} onChange={(e) => setFrequency(e.target.value as "weekly" | "monthly")}>
+                <option value="weekly">weekly</option>
+                <option value="monthly">monthly</option>
+              </select>
+            </label>
+            {frequency === "weekly" ? (
+              <label>
+                Debit day
+                <select value={dayOfWeek} onChange={(e) => setDayOfWeek(Number(e.target.value))}>
+                  <option value={0}>Sunday</option>
+                  <option value={1}>Monday</option>
+                  <option value={2}>Tuesday</option>
+                  <option value={3}>Wednesday</option>
+                  <option value={4}>Thursday</option>
+                  <option value={5}>Friday</option>
+                  <option value={6}>Saturday</option>
+                </select>
+              </label>
+            ) : (
+              <label>
+                Day of month (1–28)
+                <input type="number" min={1} max={28} value={dayOfMonth} onChange={(e) => setDayOfMonth(Number(e.target.value))} />
+              </label>
+            )}
+          </div>
+          <button
+            onClick={async () => {
+              setErr(null);
+              setSaved(null);
+              try {
+                await request("/autopay/schedule", { method: "PUT", body: JSON.stringify(schedulePayload) });
+                setSaved("Schedule saved for this user.");
+                await refresh();
+              } catch (e: unknown) {
+                setErr(e instanceof Error ? e.message : "failed");
+              }
+            }}
+          >
+            Save schedule
+          </button>
+          {saved ? <div className="muted">{saved}</div> : null}
+        </div>
+        <div className="card">
+          <div className="card-title">Mandate</div>
+          <div className="form-grid" style={{ gridTemplateColumns: "1fr 1fr" }}>
+            <label>
+              Max debit cap (₹)
+              <input type="number" value={maxRupees} onChange={(e) => setMaxRupees(Number(e.target.value))} />
+            </label>
+            <label>
+              Payment method
+              <select value={method} onChange={(e) => setMethod(e.target.value as "card" | "upi")}>
+                <option value="card">Card (recurring)</option>
+                <option value="upi">UPI Autopay</option>
+              </select>
+            </label>
+          </div>
+          <div className="muted" style={{ marginBottom: 8, fontSize: 13 }}>
+            No fixed Razorpay plan. Cap is the maximum per debit; actual amount follows each loan. Prefer Card until UPI
+            Autopay is activated.
+          </div>
+          <div className="page-actions" style={{ flexWrap: "wrap" }}>
+            {isRazorpay ? (
+              <>
+                <button disabled={busy} onClick={() => void createRegistrationLink()}>
+                  {busy ? "Creating link…" : "Create Autopay link to send"}
+                </button>
+                <button className="secondary" disabled={busy || !status?.mandate} onClick={() => void syncApproval()}>
+                  Check if borrower approved
+                </button>
+                {registrationUrl ? (
+                  <button
+                    className="secondary"
+                    onClick={async () => {
+                      await navigator.clipboard.writeText(registrationUrl);
+                      setSaved("Link copied.");
+                    }}
+                  >
+                    Copy link
+                  </button>
+                ) : null}
+                <button className="secondary" disabled={busy} onClick={() => void startRazorpayRegister()}>
+                  Open Checkout here
+                </button>
+              </>
+            ) : (
+              <button onClick={() => act("/autopay/mock/activate", payload)}>Activate</button>
+            )}
+            <button className="secondary" onClick={() => act("/autopay/pause")} disabled={mandateStatus !== "active"}>
+              Pause
+            </button>
+            <button className="secondary" onClick={() => act("/autopay/resume")} disabled={mandateStatus !== "paused"}>
+              Resume
+            </button>
+            <button className="danger" onClick={() => act("/autopay/cancel")}>
+              Cancel
+            </button>
+            {!isRazorpay ? (
+              <button className="secondary" onClick={() => act("/autopay/replace", payload)}>
+                Replace
+              </button>
+            ) : null}
+          </div>
+          {registrationUrl ? (
+            <div className="muted mono" style={{ marginTop: 8, wordBreak: "break-all" }}>
+              Send this link: {registrationUrl}
+            </div>
+          ) : null}
+          {status?.mandate?.provider_order_id ? (
+            <div className="muted" style={{ marginTop: 8 }}>
+              Razorpay order: {status.mandate.provider_order_id}
+            </div>
+          ) : null}
+          {status?.next_debit ? (
+            <div className="muted" style={{ marginTop: 8 }}>
+              Next: {status.next_debit.party_name} on {status.next_debit.due_on}
+            </div>
+          ) : null}
+          <div className="muted" style={{ marginTop: 8 }}>
+            Last attempt: {status?.last_attempt?.status ?? "-"}
+            {status?.last_attempt?.failure_reason ? ` · ${status.last_attempt.failure_reason}` : ""}
+          </div>
+        </div>
+        <div className="card">
+          <div className="card-title">Collection rules</div>
+          <div>Debits run only when the mandate is active, on this user's debit day.</div>
+          <div>An installment above the cap is rejected and is not retried.</div>
+          <div>A confirmed debit is written to the loan ledger as a repayment.</div>
+          <div className="muted">Payments mode: {paymentsMode}</div>
+          {isRazorpay ? (
+            <div className="muted" style={{ marginTop: 8 }}>
+              Test mode can validate keys and order creation. Full UPI app approval often needs Live mode and Autopay enabled by Razorpay support.
+            </div>
+          ) : null}
+        </div>
+      </div>
+    </div>
+  );
+}

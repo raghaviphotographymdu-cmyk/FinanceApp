@@ -1,0 +1,19 @@
+# dependencies
+node_modules
+
+# builds
+dist
+build
+
+# env
+.env
+.env.*
+
+# logs
+*.log
+
+# OS/editor
+.DS_Store
+Thumbs.db
+.vscode
+
