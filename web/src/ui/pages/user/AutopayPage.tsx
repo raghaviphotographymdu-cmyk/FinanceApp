@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { useApi } from "../../api/http";
+import { useAuth } from "../../state/auth";
 import { Badge } from "../../components/Badge";
 import { debitDayLabel, formatINRFromPaise } from "../../lib/format";
 
@@ -28,8 +29,16 @@ function loadRazorpayScript(): Promise<void> {
   });
 }
 
+function phoneDigits(phone: unknown): number {
+  return String(phone ?? "").replace(/\D/g, "").length;
+}
+
 export function AutopayPage() {
   const { request } = useApi();
+  const { session } = useAuth();
+  const isAdmin = session?.user.role === "admin";
+  const [borrowers, setBorrowers] = useState<Array<{ id: string; name: string; phone?: string | null }>>([]);
+  const [borrowerId, setBorrowerId] = useState("");
   const [status, setStatus] = useState<any>(null);
   const [err, setErr] = useState<string | null>(null);
   const [maxRupees, setMaxRupees] = useState(5000);
@@ -61,8 +70,16 @@ export function AutopayPage() {
 
   useEffect(() => {
     refresh().catch((e: unknown) => setErr(e instanceof Error ? e.message : "failed"));
+    if (!isAdmin) return;
+    request<{ users: Array<{ id: string; name: string; phone?: string | null; role: string }> }>("/admin/users")
+      .then((r) => {
+        const list = r.users.filter((u) => u.role === "user");
+        setBorrowers(list);
+        setBorrowerId((current) => current || list[0]?.id || "");
+      })
+      .catch((e: unknown) => setErr(e instanceof Error ? e.message : "failed"));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [isAdmin]);
 
   const mandateStatus = status?.mandate?.status as string | undefined;
   const paymentsMode = (status?.payments_mode as string | undefined) ?? "mock";
@@ -85,12 +102,27 @@ export function AutopayPage() {
     }
   }
 
+  const selectedBorrower = borrowers.find((b) => b.id === borrowerId) ?? null;
+
   async function createRegistrationLink() {
     setErr(null);
     setSaved(null);
+    if (isAdmin) {
+      if (!selectedBorrower) {
+        setErr("Create a borrower under Admin → Staff first.");
+        return;
+      }
+      if (phoneDigits(selectedBorrower.phone) < 10) {
+        setErr("This borrower has no 10-digit mobile number. Save one under Admin → Users, then create the link.");
+        return;
+      }
+    }
     setBusy(true);
     try {
-      const created = await request<{ registration_url: string }>("/autopay/razorpay/registration-link", {
+      const path = isAdmin
+        ? `/admin/users/${selectedBorrower!.id}/autopay/registration-link`
+        : "/autopay/razorpay/registration-link";
+      const created = await request<{ registration_url: string }>(path, {
         method: "POST",
         body: JSON.stringify(payload)
       });
@@ -108,7 +140,8 @@ export function AutopayPage() {
     setErr(null);
     setBusy(true);
     try {
-      const r = await request<{ mandate: any }>("/autopay/razorpay/sync", { method: "POST" });
+      const path = isAdmin && selectedBorrower ? `/admin/users/${selectedBorrower.id}/autopay/sync` : "/autopay/razorpay/sync";
+      const r = await request<{ mandate: any }>(path, { method: "POST" });
       setSaved(
         r.mandate?.status === "active"
           ? "Borrower approved. Mandate is active."
@@ -214,9 +247,11 @@ export function AutopayPage() {
       </div>
       {err ? <div className="card error">Error: {err}</div> : null}
       <p className="muted">
-        Debit day and frequency apply to every active loan for this user.
+        {isAdmin
+          ? "Choose the borrower. The link uses that person's mobile number, not the admin login."
+          : "Debit day and frequency apply to every active loan for this user."}
         {isRazorpay
-          ? " Create a registration link and send it to the borrower. They approve UPI Autopay without logging into this app."
+          ? " They approve UPI Autopay from the link. They do not log in here."
           : " Mock mode activates a local mandate without UPI approval."}
       </p>
 
@@ -298,6 +333,20 @@ export function AutopayPage() {
         <div className="card">
           <div className="card-title">Mandate</div>
           <div className="form-grid" style={{ gridTemplateColumns: "1fr 1fr" }}>
+            {isAdmin ? (
+              <label>
+                Borrower
+                <select value={borrowerId} onChange={(e) => setBorrowerId(e.target.value)}>
+                  {borrowers.length === 0 ? <option value="">No borrowers yet</option> : null}
+                  {borrowers.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.name}
+                      {phoneDigits(b.phone) >= 10 ? "" : " (no mobile)"}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : null}
             <label>
               Max debit cap (₹)
               <input type="number" value={maxRupees} onChange={(e) => setMaxRupees(Number(e.target.value))} />
@@ -311,8 +360,10 @@ export function AutopayPage() {
             </label>
           </div>
           <div className="muted" style={{ marginBottom: 8, fontSize: 13 }}>
-            No fixed Razorpay plan. Cap is the maximum per debit; actual amount follows each loan. Prefer Card until UPI
-            Autopay is activated.
+            No fixed Razorpay plan. The cap is the maximum per debit. UPI Autopay is the method to send.
+            {isAdmin && selectedBorrower && phoneDigits(selectedBorrower.phone) < 10
+              ? " This borrower still needs a 10-digit mobile number under Admin → Users."
+              : ""}
           </div>
           <div className="page-actions" style={{ flexWrap: "wrap" }}>
             {isRazorpay ? (
