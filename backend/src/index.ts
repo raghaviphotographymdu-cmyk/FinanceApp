@@ -720,13 +720,14 @@ app.post(
     try {
       await client.query("begin");
       const party = await client.query(
-        `select 1 from parties where id=$1 and user_id=$2 and business_id=$3`,
+        `select id, name, phone from parties where id=$1 and user_id=$2 and business_id=$3`,
         [b.party_id, userId, businessId]
       );
       if (party.rowCount === 0) {
         await client.query("rollback");
         return res.status(400).json({ error: "party_not_found" });
       }
+      const partyRow = party.rows[0] as { id: string; name: string; phone: string | null };
       const r = await client.query(
         `insert into loans(user_id, business_id, party_id, principal_paise, start_date, frequency, fixed_installment_paise, day_of_week, day_of_month)
          values ($1,$2,$3,$4,$5,$6,$7,$8,$9)
@@ -740,7 +741,61 @@ app.post(
         [loan.id, b.principal_paise, b.start_date]
       );
       await client.query("commit");
-      res.status(201).json({ loan });
+
+      const installmentRupees = Number(b.fixed_installment_paise) / 100;
+      const maxRupees = Math.max(installmentRupees * 5, installmentRupees);
+      const mandateSchedule = {
+        frequency: b.frequency as "weekly" | "monthly",
+        day_of_week: b.day_of_week ?? null,
+        day_of_month: b.day_of_month ?? null
+      };
+      let registration_url_upi: string | null = null;
+      let registration_url_card: string | null = null;
+      let registration_error: string | null = null;
+      if (env.PAYMENTS_MODE === "razorpay") {
+        const contactPhone = razorpayPhone(partyRow.phone);
+        if (!contactPhone) {
+          registration_error =
+            "Add a 10-digit mobile number on this party. Razorpay needs it to create the Autopay link.";
+        } else {
+          const errors: string[] = [];
+          for (const method of ["upi", "card"] as const) {
+            try {
+              const created = await createRazorpayRegistrationLink({
+                userId,
+                maxAmountPaise: rupeesToPaise(maxRupees),
+                schedule: mandateSchedule,
+                method,
+                loanId: loan.id,
+                contactOverride: { name: partyRow.name, phone: contactPhone }
+              });
+              if (method === "upi") registration_url_upi = created.registration_url;
+              else registration_url_card = created.registration_url;
+            } catch (e: any) {
+              const msg = String(e?.error?.description || e?.message || "registration_link_failed");
+              errors.push(
+                /phone_required_for_razorpay|phone.*(required|invalid|missing)|contact.*(required|invalid|missing)/i.test(
+                  msg
+                )
+                  ? "Add a 10-digit mobile number on this party. Razorpay needs it to create the Autopay link."
+                  : `${method}: ${msg.slice(0, 200)}`
+              );
+            }
+          }
+          if (errors.length) registration_error = errors.join(" · ");
+          const refreshed = await pool.query(`select * from loans where id=$1`, [loan.id]);
+          if (refreshed.rows[0]) Object.assign(loan, refreshed.rows[0]);
+        }
+      }
+
+      res.status(201).json({
+        loan,
+        registration_url: registration_url_upi ?? registration_url_card,
+        registration_url_upi,
+        registration_url_card,
+        registration_error,
+        max_amount_rupees: maxRupees
+      });
     } catch (e) {
       await client.query("rollback");
       throw e;
@@ -769,10 +824,11 @@ app.get("/loans/summary", requireAuth, books("loans"), async (req: AuthedRequest
   const userId = req.auth!.booksUserId;
   const businessId = req.auth!.businessId;
   const loansRes = await pool.query(
-    `select l.id, p.name as party_name, l.frequency, l.start_date, l.day_of_week, l.day_of_month,
-            l.fixed_installment_paise, l.status,
+    `select l.id, p.name as party_name, p.phone as party_phone, l.frequency, l.start_date, l.day_of_week, l.day_of_month,
+            l.fixed_installment_paise, l.status, l.principal_paise,
+            l.autopay_upi_url, l.autopay_card_url,
             ic.autopay_frequency, ic.autopay_day_of_week, ic.autopay_day_of_month,
-            coalesce(t.total,0) as outstanding_paise
+            coalesce(t.total, l.principal_paise) as outstanding_paise
        from loans l
        join parties p on p.id = l.party_id
        left join user_interest_config ic on ic.user_id = l.user_id
@@ -797,6 +853,22 @@ app.get("/loans/summary", requireAuth, books("loans"), async (req: AuthedRequest
     [userId]
   );
   const autopay_status = mandateRes.rows[0]?.status ?? null;
+
+  // Repair loans that were saved without a disbursement ledger row.
+  for (const l of loansRes.rows) {
+    const hasLedger = await pool.query(
+      `select 1 from ledger_entries where loan_id=$1 and deleted_at is null limit 1`,
+      [l.id]
+    );
+    if (!hasLedger.rowCount && Number(l.principal_paise) > 0) {
+      await pool.query(
+        `insert into ledger_entries(loan_id, entry_type, amount_paise, occurred_on, note)
+         values ($1,'disbursement',$2,$3,'Backfilled missing disbursement')`,
+        [l.id, l.principal_paise, isoDateFromDb(l.start_date)]
+      );
+      l.outstanding_paise = l.principal_paise;
+    }
+  }
 
   const today = toISODate(new Date());
   const loans = loansRes.rows.map((l) => {

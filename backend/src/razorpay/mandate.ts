@@ -41,17 +41,22 @@ export function razorpayPhone(raw: unknown): string | null {
   return contact;
 }
 
-async function loadUserContact(userId: string) {
+export type RazorpayContact = { name: string; contact: string; email: string };
+
+async function loadUserContact(userId: string, override?: { name?: string; phone?: string | null; email?: string | null }): Promise<RazorpayContact> {
   const r = await pool.query(`select id, name, phone, email from users where id=$1`, [userId]);
   const user = r.rows[0];
   if (!user) throw new Error("user_not_found");
-  const contact = razorpayPhone(user.phone);
+  const contact = razorpayPhone(override?.phone ?? user.phone);
   if (!contact) {
     throw new Error("phone_required_for_razorpay");
   }
-  const email = user.email ? String(user.email) : `${user.id.replace(/-/g, "").slice(0, 12)}@financeapp.local`;
+  const email =
+    (override?.email ? String(override.email) : null) ||
+    (user.email ? String(user.email) : null) ||
+    `${user.id.replace(/-/g, "").slice(0, 12)}@financeapp.local`;
   return {
-    name: String(user.name ?? "Customer"),
+    name: String(override?.name || user.name || "Customer"),
     contact,
     email
   };
@@ -141,9 +146,11 @@ export async function createRazorpayRegistrationLink(params: {
   schedule: MandateSchedule;
   method?: RegistrationMethod;
   loanId?: string | null;
+  /** Prefer the borrower's / party's mobile when the books owner has no phone. */
+  contactOverride?: { name?: string; phone?: string | null; email?: string | null };
 }) {
   const razorpay = requireRazorpay();
-  const contact = await loadUserContact(params.userId);
+  const contact = await loadUserContact(params.userId, params.contactOverride);
   const method: RegistrationMethod = params.method === "card" ? "card" : "upi";
   const nowSec = Math.floor(Date.now() / 1000);
   const linkExpireBy = nowSec + 7 * 24 * 60 * 60;
