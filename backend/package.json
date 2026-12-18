@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "worker": "tsx watch src/worker.ts",
-    "start": "node dist/index.js",
+    "start": "node dist/db/migrate.js && node dist/index.js",
     "build": "tsc -p tsconfig.json",
     "lint": "eslint .",
     "db:migrate": "node --import tsx src/db/migrate.ts",

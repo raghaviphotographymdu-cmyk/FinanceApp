@@ -25,10 +25,12 @@ export function useApi() {
         }
       }
       if (!res.ok) {
-        const err =
-          json && typeof json === "object" && json !== null && "error" in json
-            ? String((json as { error: unknown }).error)
-            : `http_${res.status}`;
+        const errObj = json && typeof json === "object" && json !== null ? (json as { error?: unknown; detail?: unknown }) : null;
+        const err = errObj?.error
+          ? errObj.detail
+            ? `${String(errObj.error)}: ${String(errObj.detail)}`
+            : String(errObj.error)
+          : `http_${res.status}`;
         throw new Error(err);
       }
       return json as T;

@@ -29,8 +29,10 @@ function loadRazorpayScript(): Promise<void> {
   });
 }
 
-function phoneDigits(phone: unknown): number {
-  return String(phone ?? "").replace(/\D/g, "").length;
+function hasValidMobile(phone: unknown): boolean {
+  const digits = String(phone ?? "").replace(/\D/g, "");
+  const last10 = digits.length >= 10 ? digits.slice(-10) : "";
+  return Boolean(last10) && !/^0+$/.test(last10);
 }
 
 export function AutopayPage() {
@@ -67,6 +69,7 @@ export function AutopayPage() {
         request<{ payments_mode?: string }>("/autopay/status"),
         request<{
           user: {
+            phone?: string | null;
             autopay_frequency?: string | null;
             autopay_day_of_week?: number | null;
             autopay_day_of_month?: number | null;
@@ -91,6 +94,9 @@ export function AutopayPage() {
             day_of_month: detail.user.autopay_day_of_month
           }
         : null;
+      setBorrowers((prev) =>
+        prev.map((b) => (b.id === id ? { ...b, phone: detail.user?.phone ?? b.phone } : b))
+      );
       setStatus({
         mandate,
         schedule,
@@ -161,7 +167,7 @@ export function AutopayPage() {
         setErr("Create a borrower under Admin → Staff first.");
         return;
       }
-      if (phoneDigits(selectedBorrower.phone) < 10) {
+      if (!hasValidMobile(selectedBorrower.phone)) {
         setErr("This borrower has no 10-digit mobile number. Save one under Admin → Users, then create the link.");
         return;
       }
@@ -394,7 +400,7 @@ export function AutopayPage() {
                   {borrowers.map((b) => (
                     <option key={b.id} value={b.id}>
                       {b.name}
-                      {phoneDigits(b.phone) >= 10 ? "" : " (no mobile)"}
+                      {hasValidMobile(b.phone) ? "" : " (no mobile)"}
                     </option>
                   ))}
                 </select>
@@ -414,7 +420,7 @@ export function AutopayPage() {
           </div>
           <div className="muted" style={{ marginBottom: 8, fontSize: 13 }}>
             No fixed Razorpay plan. The cap is the maximum per debit. UPI Autopay is the method to send.
-            {isAdmin && selectedBorrower && phoneDigits(selectedBorrower.phone) < 10
+            {isAdmin && selectedBorrower && !hasValidMobile(selectedBorrower.phone)
               ? " This borrower still needs a 10-digit mobile number under Admin → Users."
               : ""}
           </div>

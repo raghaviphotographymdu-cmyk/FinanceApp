@@ -819,6 +819,8 @@ export function AdminUsersPage() {
                     try {
                       const created = await request<{
                         registration_url?: string | null;
+                        registration_url_upi?: string | null;
+                        registration_url_card?: string | null;
                         registration_error?: string | null;
                         max_amount_rupees?: number;
                       }>(`/admin/users/${selectedUserId}/loans`, {
@@ -828,18 +830,23 @@ export function AdminUsersPage() {
                           fixed_installment_paise: Math.round(loanForm.installment_rupees * 100),
                           start_date: loanForm.start_date,
                           phone: phoneDraft,
-                          method: linkMethod,
                           frequency: drawerEdit.frequency,
                           day_of_week: drawerEdit.day_of_week,
                           day_of_month: drawerEdit.day_of_month,
                           max_amount_rupees: Math.max(loanForm.installment_rupees * 5, loanForm.installment_rupees)
                         })
                       });
-                      if (created.registration_url) {
-                        setRegistrationUrl(created.registration_url);
-                        setRunMsg("Loan created. Send this Autopay link to the borrower.");
+                      const upi = created.registration_url_upi ?? null;
+                      const card = created.registration_url_card ?? null;
+                      setRegistrationUrl(upi ?? card ?? created.registration_url ?? null);
+                      if (upi || card) {
+                        setRunMsg(
+                          `Loan created. UPI and Card Autopay links are in the loan list below.${
+                            created.registration_error ? ` Note: ${created.registration_error}` : ""
+                          }`
+                        );
                       } else {
-                        setRunMsg(created.registration_error ?? "Loan created, but the Autopay link was not created.");
+                        setRunMsg(created.registration_error ?? "Loan created, but the Autopay links were not created.");
                       }
                       await reloadDetail(selectedUserId);
                     } catch (e: any) {
@@ -847,35 +854,79 @@ export function AdminUsersPage() {
                     }
                   }}
                 >
-                  Create loan and Autopay link
+                  Create loan and Autopay links
                 </button>
-                {registrationUrl ? (
-                  <div className="muted mono" style={{ marginTop: 8, wordBreak: "break-all" }}>
-                    Autopay link: {registrationUrl}
-                  </div>
-                ) : null}
+                {runMsg ? <div className="muted" style={{ marginTop: 8 }}>{runMsg}</div> : null}
                 {!(detail?.loans ?? []).length ? (
                   <div className="muted">No loans</div>
                 ) : (
                   <div className="table">
                     <div
                       className="row head"
-                      style={{ gridTemplateColumns: "1.1fr 0.6fr 0.5fr 0.9fr" }}
+                      style={{ gridTemplateColumns: "0.9fr 0.45fr 0.7fr 1.2fr 1.2fr" }}
                     >
                       <div>Party</div>
                       <div>Freq</div>
-                      <div>Loan</div>
                       <div>Outstanding</div>
+                      <div>UPI Autopay</div>
+                      <div>Card Autopay</div>
                     </div>
                     {(detail?.loans ?? []).map((l: any) => (
-                      <div className="row" key={l.id} style={{ gridTemplateColumns: "1.1fr 0.6fr 0.5fr 0.9fr" }}>
+                      <div
+                        className="row"
+                        key={l.id}
+                        style={{ gridTemplateColumns: "0.9fr 0.45fr 0.7fr 1.2fr 1.2fr" }}
+                      >
                         <div style={{ fontWeight: 700, color: "var(--text-h)" }}>{l.party_name}</div>
                         <div>
                           <Badge tone="neutral">{l.frequency}</Badge>
                         </div>
-                        <div className="mono">{shortId(l.id)}</div>
                         <div className="mono" style={{ fontWeight: 800, color: "var(--text-h)" }}>
                           {formatINRFromPaise(Number(l.outstanding_paise ?? 0))}
+                        </div>
+                        <div className="mono" style={{ fontSize: 12, wordBreak: "break-all" }}>
+                          {l.autopay_upi_url ? (
+                            <>
+                              <a href={l.autopay_upi_url} target="_blank" rel="noreferrer">
+                                Open
+                              </a>{" "}
+                              <button
+                                type="button"
+                                className="secondary"
+                                style={{ padding: "2px 8px", fontSize: 12 }}
+                                onClick={async () => {
+                                  await navigator.clipboard.writeText(String(l.autopay_upi_url));
+                                  setRunMsg("UPI link copied.");
+                                }}
+                              >
+                                Copy
+                              </button>
+                            </>
+                          ) : (
+                            "—"
+                          )}
+                        </div>
+                        <div className="mono" style={{ fontSize: 12, wordBreak: "break-all" }}>
+                          {l.autopay_card_url ? (
+                            <>
+                              <a href={l.autopay_card_url} target="_blank" rel="noreferrer">
+                                Open
+                              </a>{" "}
+                              <button
+                                type="button"
+                                className="secondary"
+                                style={{ padding: "2px 8px", fontSize: 12 }}
+                                onClick={async () => {
+                                  await navigator.clipboard.writeText(String(l.autopay_card_url));
+                                  setRunMsg("Card link copied.");
+                                }}
+                              >
+                                Copy
+                              </button>
+                            </>
+                          ) : (
+                            "—"
+                          )}
                         </div>
                       </div>
                     ))}

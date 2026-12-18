@@ -140,6 +140,7 @@ export async function createRazorpayRegistrationLink(params: {
   maxAmountPaise: number;
   schedule: MandateSchedule;
   method?: RegistrationMethod;
+  loanId?: string | null;
 }) {
   const razorpay = requireRazorpay();
   const contact = await loadUserContact(params.userId);
@@ -172,6 +173,7 @@ export async function createRazorpayRegistrationLink(params: {
     expire_by: linkExpireBy,
     notes: {
       financeapp_user_id: params.userId,
+      financeapp_loan_id: params.loanId ?? "",
       purpose: `${method}_autopay_registration_link`,
       method
     }
@@ -191,17 +193,24 @@ export async function createRazorpayRegistrationLink(params: {
     link.customer_details?.id ??
     null;
 
+  // Keep other method's pending links. Only replace active/paused or same-method drafts.
   await pool.query(
     `update mandates set status='cancelled', updated_at=now()
-      where user_id=$1 and status in ('active','paused','created')`,
-    [params.userId]
+      where user_id=$1
+        and status in ('active','paused','created')
+        and (
+          status in ('active','paused')
+          or coalesce(registration_method, '') = $2
+          or (registration_method is null and $2 = 'upi')
+        )`,
+    [params.userId, method]
   );
 
   const inserted = await pool.query(
     `insert into mandates(
         user_id, status, max_amount_paise, frequency, day_of_week, day_of_month,
-        provider, provider_customer_id, provider_order_id, registration_url
-      ) values ($1,'created',$2,$3,$4,$5,'razorpay',$6,$7,$8)
+        provider, provider_customer_id, provider_order_id, registration_url, registration_method
+      ) values ($1,'created',$2,$3,$4,$5,'razorpay',$6,$7,$8,$9)
       returning *`,
     [
       params.userId,
@@ -211,9 +220,19 @@ export async function createRazorpayRegistrationLink(params: {
       params.schedule.day_of_month,
       customerId,
       link.order_id ?? link.id ?? null,
-      shortUrl
+      shortUrl,
+      method
     ]
   );
+
+  if (params.loanId) {
+    const col = method === "card" ? "autopay_card_url" : "autopay_upi_url";
+    await pool.query(`update loans set ${col}=$2 where id=$1 and user_id=$3`, [
+      params.loanId,
+      shortUrl,
+      params.userId
+    ]);
+  }
 
   return {
     mandate: inserted.rows[0],

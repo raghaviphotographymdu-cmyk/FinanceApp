@@ -94,7 +94,8 @@ app.get("/admin/users/:userId/detail", requireAuth, requireAdmin, async (req, re
       [userId]
     ),
     pool.query(
-      `select l.id, p.name as party_name, l.frequency, l.fixed_installment_paise, l.status,
+      `select l.id, p.name as party_name, p.phone as party_phone, l.frequency, l.fixed_installment_paise, l.status,
+              l.autopay_upi_url, l.autopay_card_url,
               coalesce(t.total,0) as outstanding_paise
          from loans l
          join parties p on p.id=l.party_id
@@ -358,33 +359,54 @@ app.post(
         [loan.rows[0].id, body.principal_paise, body.start_date]
       );
       await client.query("commit");
+      const loanId = loan.rows[0].id as string;
       const installmentRupees = body.fixed_installment_paise / 100;
       const maxRupees = Math.max(body.max_amount_rupees ?? 0, installmentRupees * 5, installmentRupees);
+      const mandateSchedule = {
+        frequency: frequency as "weekly" | "monthly",
+        day_of_week: dayOfWeek,
+        day_of_month: dayOfMonth
+      };
       let registration_url: string | null = null;
+      let registration_url_upi: string | null = null;
+      let registration_url_card: string | null = null;
       let registration_error: string | null = null;
       if (env.PAYMENTS_MODE === "razorpay") {
-        try {
-          const created = await createRazorpayRegistrationLink({
-            userId,
-            maxAmountPaise: rupeesToPaise(maxRupees),
-            schedule: {
-              frequency,
-              day_of_week: dayOfWeek,
-              day_of_month: dayOfMonth
-            },
-            method: body.method === "card" ? "card" : "upi"
-          });
-          registration_url = created.registration_url;
-        } catch (e: any) {
-          const msg = String(e?.error?.description || e?.message || "registration_link_failed");
-          registration_error = msg.includes("phone_required_for_razorpay") || /contact/i.test(msg)
-            ? "Add a real 10-digit mobile number on this borrower. Razorpay needs it to create the Autopay link."
-            : msg.slice(0, 300);
+        const errors: string[] = [];
+        for (const method of ["upi", "card"] as const) {
+          try {
+            const created = await createRazorpayRegistrationLink({
+              userId,
+              maxAmountPaise: rupeesToPaise(maxRupees),
+              schedule: mandateSchedule,
+              method,
+              loanId
+            });
+            if (method === "upi") registration_url_upi = created.registration_url;
+            else registration_url_card = created.registration_url;
+          } catch (e: any) {
+            const msg = String(e?.error?.description || e?.message || "registration_link_failed");
+            errors.push(
+              /phone_required_for_razorpay|phone.*(required|invalid|missing)|contact.*(required|invalid|missing)/i.test(msg)
+                ? "Add a real 10-digit mobile number on this borrower. Razorpay needs it to create the Autopay link."
+                : `${method}: ${msg.slice(0, 200)}`
+            );
+          }
         }
+        registration_url = registration_url_upi ?? registration_url_card;
+        if (!registration_url && errors.length) registration_error = errors.join(" · ");
+        else if (errors.length) registration_error = errors.join(" · ");
+        const refreshed = await pool.query(
+          `select * from loans where id=$1`,
+          [loanId]
+        );
+        if (refreshed.rows[0]) loan.rows[0] = refreshed.rows[0];
       }
       res.status(201).json({
         loan: loan.rows[0],
         registration_url,
+        registration_url_upi,
+        registration_url_card,
         registration_error,
         max_amount_rupees: maxRupees
       });
@@ -490,7 +512,7 @@ app.post(
       res.status(201).json({ ...created, schedule });
     } catch (e: any) {
       const msg = String(e?.error?.description || e?.message || "registration_link_failed");
-      if (msg.includes("phone_required_for_razorpay") || /contact/i.test(msg)) {
+      if (/phone_required_for_razorpay|phone.*(required|invalid|missing)|contact.*(required|invalid|missing)/i.test(msg)) {
         return res.status(400).json({
           error: "Add a real 10-digit mobile number on this borrower. Razorpay needs it to create the Autopay link."
         });

@@ -6,15 +6,26 @@ import { pool } from "./pool.js";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-async function main() {
-  const sqlDir = path.join(__dirname, "sql");
-  const files = (await readdir(sqlDir))
-    .filter((f) => f.endsWith(".sql"))
-    .sort((a, b) => a.localeCompare(b));
-
-  if (files.length === 0) {
-    throw new Error(`No .sql migrations found in ${sqlDir}`);
+async function resolveSqlDir() {
+  const candidates = [
+    path.join(__dirname, "sql"),
+    path.join(__dirname, "../../src/db/sql"),
+    path.join(process.cwd(), "src/db/sql")
+  ];
+  for (const dir of candidates) {
+    try {
+      const files = (await readdir(dir)).filter((f) => f.endsWith(".sql"));
+      if (files.length) return { dir, files };
+    } catch {
+      // try next
+    }
   }
+  throw new Error(`No .sql migrations found near ${__dirname}`);
+}
+
+async function main() {
+  const { dir: sqlDir, files: unsorted } = await resolveSqlDir();
+  const files = [...unsorted].sort((a, b) => a.localeCompare(b));
 
   const client = await pool.connect();
   try {
