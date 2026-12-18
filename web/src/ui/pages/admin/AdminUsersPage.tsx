@@ -971,9 +971,18 @@ export function AdminUsersPage() {
                         </div>
                         <div>
                           <Badge
-                            tone={a.status === "succeeded" ? "success" : a.status === "failed" ? "danger" : "warning"}
+                            tone={
+                              a.status === "succeeded"
+                                ? "success"
+                                : a.status === "failed"
+                                  ? "danger"
+                                  : a.status === "skipped"
+                                    ? "neutral"
+                                    : "warning"
+                            }
                           >
                             {a.status}
+                            {a.status === "skipped" && a.failure_reason === "manual_payment" ? " (manual)" : ""}
                           </Badge>
                         </div>
                         <div className="mono" style={{ fontSize: 12 }} title={a.failure_reason ?? ""}>

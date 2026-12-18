@@ -1,6 +1,15 @@
 import { pool } from "../db/pool.js";
 import { addDaysISO, isoDateFromDb, toISODate } from "../domain/dates.js";
-import { computeRunDateForAttempt, effectiveSchedule, isScheduledDueOn } from "../domain/schedule.js";
+import {
+  dueOnCoveringDate,
+  remainingForDue
+} from "../domain/installmentCoverage.js";
+import {
+  computeRunDateForAttempt,
+  effectiveSchedule,
+  isScheduledDueOn,
+  type LoanSchedule
+} from "../domain/schedule.js";
 import { chargeFixedInstallment, NON_RETRY_REASONS } from "../payments/payments.js";
 import { accrueLateFeePaise, accrueSimpleInterestPaise } from "../domain/interest.js";
 
@@ -116,7 +125,20 @@ async function queueDueAttemptsForDate(
     }
 
     for (const dueOn of dueDates) {
-      const amountPaise = typeof l.fixed_installment_paise === "string" ? Number(l.fixed_installment_paise) : l.fixed_installment_paise;
+      const installmentPaise =
+        typeof l.fixed_installment_paise === "string"
+          ? Number(l.fixed_installment_paise)
+          : l.fixed_installment_paise;
+      const graceDays = Number(l.grace_days ?? 0);
+      const remaining = await remainingForDue({
+        loanId: l.id,
+        dueOn,
+        installmentPaise,
+        schedule,
+        startDate: normalizeDbDate(l.start_date),
+        graceDays
+      });
+
       const mandateRes = await pool.query(
         `select id from mandates where user_id=$1 order by created_at desc limit 1`,
         [l.user_id]
@@ -134,11 +156,22 @@ async function queueDueAttemptsForDate(
         attemptNo = Number(maxRes.rows[0]?.m ?? 0) + 1;
       }
 
+      if (remaining <= 0) {
+        const ins = await pool.query(
+          `insert into payment_attempts(user_id, loan_id, mandate_id, due_on, attempt_no, amount_paise, status, failure_reason)
+           values ($1,$2,$3,$4,$5,$6,'skipped','manual_payment')
+           on conflict (user_id, loan_id, due_on, attempt_no) do nothing`,
+          [l.user_id, l.id, mandateId, dueOn, attemptNo, installmentPaise]
+        );
+        created += ins.rowCount ?? 0;
+        continue;
+      }
+
       const ins = await pool.query(
         `insert into payment_attempts(user_id, loan_id, mandate_id, due_on, attempt_no, amount_paise, status)
          values ($1,$2,$3,$4,$5,$6,'queued')
          on conflict (user_id, loan_id, due_on, attempt_no) do nothing`,
-        [l.user_id, l.id, mandateId, dueOn, attemptNo, amountPaise]
+        [l.user_id, l.id, mandateId, dueOn, attemptNo, remaining]
       );
       created += ins.rowCount ?? 0;
     }
@@ -175,10 +208,13 @@ async function processQueuedAttemptsForUser(
 async function settleQueued(rows: any[], today: string, opts: { skipGrace?: boolean } = {}) {
   let succeeded = 0;
   let failed = 0;
+  let skipped = 0;
 
   for (const pa of rows) {
     const loanRes = await pool.query(
-      `select l.status, coalesce(ic.grace_days,0) as grace_days
+      `select l.status, l.start_date, l.frequency, l.day_of_week, l.day_of_month, l.fixed_installment_paise,
+              coalesce(ic.grace_days,0) as grace_days,
+              ic.autopay_frequency, ic.autopay_day_of_week, ic.autopay_day_of_month
          from loans l
          left join user_interest_config ic on ic.user_id=l.user_id
         where l.id=$1`,
@@ -206,6 +242,22 @@ async function settleQueued(rows: any[], today: string, opts: { skipGrace?: bool
     );
     if (!claimed.rowCount) continue;
 
+    const schedule = loanScheduleFromRow(loan);
+    const installmentPaise = Number(loan.fixed_installment_paise);
+    const remaining = await remainingForDue({
+      loanId: pa.loan_id,
+      dueOn,
+      installmentPaise,
+      schedule,
+      startDate: normalizeDbDate(loan.start_date),
+      graceDays: opts.skipGrace ? 0 : graceDays
+    });
+    if (remaining <= 0) {
+      await markSkipped(pa.id, "manual_payment");
+      skipped++;
+      continue;
+    }
+
     const activeMandate = await pool.query(
       `select id from mandates where user_id=$1 and status='active' order by created_at desc limit 1`,
       [pa.user_id]
@@ -231,7 +283,7 @@ async function settleQueued(rows: any[], today: string, opts: { skipGrace?: bool
 
     await maybePostInterest(pa.loan_id, dueOn);
     const owed = await outstandingPaise(pa.loan_id);
-    const amount = Math.min(Number(pa.amount_paise), Math.max(owed, 0));
+    const amount = Math.min(Number(pa.amount_paise), remaining, Math.max(owed, 0));
     if (amount <= 0) {
       await markFailed(pa.id, "nothing_outstanding");
       failed++;
@@ -287,7 +339,7 @@ async function settleQueued(rows: any[], today: string, opts: { skipGrace?: bool
     succeeded++;
   }
 
-  return { succeeded, failed };
+  return { succeeded, failed, skipped };
 }
 
 /**
@@ -369,7 +421,7 @@ async function findFirstLateFeeDay(loan: ActiveLoanRow, today: string): Promise<
 
     const paid = await pool.query(
       `select 1 from payment_attempts
-        where loan_id=$1 and due_on=$2 and status='succeeded'
+        where loan_id=$1 and due_on=$2 and status in ('succeeded','skipped')
         limit 1`,
       [loan.id, dueOn]
     );
@@ -449,6 +501,109 @@ async function markFailed(id: string, reason: string) {
       where id=$1`,
     [id, reason]
   );
+}
+
+async function markSkipped(id: string, reason: string) {
+  await pool.query(
+    `update payment_attempts
+        set status='skipped', failure_reason=$2, updated_at=now()
+      where id=$1`,
+    [id, reason]
+  );
+}
+
+function loanScheduleFromRow(loan: {
+  frequency: "weekly" | "monthly";
+  start_date: unknown;
+  day_of_week: number | null;
+  day_of_month: number | null;
+  autopay_frequency?: string | null;
+  autopay_day_of_week?: number | null;
+  autopay_day_of_month?: number | null;
+}): LoanSchedule {
+  return effectiveSchedule({
+    frequency: loan.frequency,
+    start_date: normalizeDbDate(loan.start_date),
+    day_of_week: loan.day_of_week,
+    day_of_month: loan.day_of_month,
+    autopay_frequency: loan.autopay_frequency,
+    autopay_day_of_week: loan.autopay_day_of_week == null ? null : Number(loan.autopay_day_of_week),
+    autopay_day_of_month: loan.autopay_day_of_month == null ? null : Number(loan.autopay_day_of_month)
+  });
+}
+
+/**
+ * After a manual ledger repayment, skip or reduce any queued Autopay for that installment period.
+ */
+export async function adjustQueuedAttemptsAfterManualRepayment(loanId: string, occurredOn: string) {
+  const loanRes = await pool.query(
+    `select l.id, l.user_id, l.start_date, l.frequency, l.day_of_week, l.day_of_month, l.fixed_installment_paise,
+            coalesce(ic.grace_days, 0) as grace_days,
+            ic.autopay_frequency, ic.autopay_day_of_week, ic.autopay_day_of_month
+       from loans l
+       left join user_interest_config ic on ic.user_id = l.user_id
+      where l.id = $1`,
+    [loanId]
+  );
+  const loan = loanRes.rows[0];
+  if (!loan) return { adjusted: 0 };
+
+  const schedule = loanScheduleFromRow(loan);
+  const startDate = normalizeDbDate(loan.start_date);
+  const graceDays = Number(loan.grace_days ?? 0);
+  const dueOn = dueOnCoveringDate(schedule, occurredOn, startDate, graceDays);
+  if (!dueOn) return { adjusted: 0 };
+
+  const installmentPaise = Number(loan.fixed_installment_paise);
+  const remaining = await remainingForDue({
+    loanId,
+    dueOn,
+    installmentPaise,
+    schedule,
+    startDate,
+    graceDays
+  });
+
+  const queued = await pool.query(
+    `select id, amount_paise
+       from payment_attempts
+      where loan_id = $1 and due_on = $2 and status = 'queued'`,
+    [loanId, dueOn]
+  );
+
+  let adjusted = 0;
+  for (const row of queued.rows) {
+    if (remaining <= 0) {
+      await markSkipped(row.id, "manual_payment");
+      adjusted++;
+    } else if (Number(row.amount_paise) !== remaining) {
+      await pool.query(
+        `update payment_attempts set amount_paise=$2, updated_at=now() where id=$1`,
+        [row.id, remaining]
+      );
+      adjusted++;
+    }
+  }
+
+  if (remaining <= 0 && queued.rowCount === 0) {
+    const exists = await pool.query(
+      `select 1 from payment_attempts
+        where loan_id=$1 and due_on=$2 and attempt_no=1
+        limit 1`,
+      [loanId, dueOn]
+    );
+    if (!exists.rowCount) {
+      await pool.query(
+        `insert into payment_attempts(user_id, loan_id, due_on, attempt_no, amount_paise, status, failure_reason)
+         values ($1,$2,$3,1,$4,'skipped','manual_payment')
+         on conflict (user_id, loan_id, due_on, attempt_no) do nothing`,
+        [loan.user_id, loanId, dueOn, installmentPaise]
+      );
+      adjusted++;
+    }
+  }
+
+  return { adjusted, dueOn, remaining };
 }
 
 async function maybeQueueRetry(pa: any) {

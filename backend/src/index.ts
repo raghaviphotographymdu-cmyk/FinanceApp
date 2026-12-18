@@ -540,7 +540,7 @@ app.post("/admin/collections/run-once", requireAuth, requireAdmin, async (_req, 
 });
 
 app.get("/admin/payment-attempts", requireAuth, requireAdmin, async (req, res) => {
-  const StatusSchema = z.enum(["queued", "processing", "succeeded", "failed"]);
+  const StatusSchema = z.enum(["queued", "processing", "succeeded", "failed", "skipped"]);
   const status = req.query.status ? StatusSchema.safeParse(req.query.status).data : undefined;
   const from = typeof req.query.from === "string" ? req.query.from : undefined; // YYYY-MM-DD
   const to = typeof req.query.to === "string" ? req.query.to : undefined; // YYYY-MM-DD

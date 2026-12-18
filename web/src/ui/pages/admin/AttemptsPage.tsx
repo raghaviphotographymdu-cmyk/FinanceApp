@@ -4,7 +4,7 @@ import { useApi } from "../../api/http";
 import { Badge } from "../../components/Badge";
 import { formatINRFromPaise, shortId } from "../../lib/format";
 
-type Filter = "all" | "succeeded" | "failed" | "queued" | "processing";
+type Filter = "all" | "succeeded" | "failed" | "queued" | "processing" | "skipped";
 
 function buildQuery(p: { userId: string; filter: Filter; from: string; to: string }) {
   const qs = new URLSearchParams();
@@ -41,7 +41,7 @@ export function AttemptsPage() {
     const t = searchParams.get("to") ?? "";
     const st = searchParams.get("status");
     const f: Filter =
-      st && ["succeeded", "failed", "queued", "processing"].includes(st) ? (st as Filter) : "all";
+      st && ["succeeded", "failed", "queued", "processing", "skipped"].includes(st) ? (st as Filter) : "all";
     setUserId(uid);
     setFrom(fr);
     setTo(t);
@@ -75,6 +75,7 @@ export function AttemptsPage() {
   const toneForStatus = (s: string) => {
     if (s === "succeeded") return "success";
     if (s === "failed") return "danger";
+    if (s === "skipped") return "neutral";
     if (s === "queued" || s === "processing") return "warning";
     return "neutral";
   };
@@ -96,6 +97,7 @@ export function AttemptsPage() {
             <option value="all">All</option>
             <option value="succeeded">Succeeded</option>
             <option value="failed">Failed</option>
+            <option value="skipped">Skipped</option>
             <option value="queued">Queued</option>
             <option value="processing">Processing</option>
           </select>

@@ -29,6 +29,8 @@ export function LoanLedgerPage() {
   });
   const [editId, setEditId] = useState<string | null>(null);
   const [edit, setEdit] = useState({ amount_rupees: 0, occurred_on: todayISO(), note: "", direction: "increase" as "increase" | "decrease" });
+  const [msg, setMsg] = useState<string | null>(null);
+  const [busyInstallment, setBusyInstallment] = useState(false);
 
   async function refresh() {
     const [l, s, a] = await Promise.all([
@@ -48,6 +50,9 @@ export function LoanLedgerPage() {
 
   const outstanding = Number(statement?.totals?.outstanding ?? 0);
   const closed = statement?.loan?.status === "closed";
+  const installmentPaise = Number(statement?.loan?.fixed_installment_paise ?? 0);
+  const installmentPayRupees =
+    installmentPaise > 0 ? Math.min(installmentPaise, Math.max(outstanding, 0)) / 100 : 0;
 
   return (
     <div>
@@ -94,6 +99,7 @@ export function LoanLedgerPage() {
         </div>
       </div>
       {err ? <div className="card error">Error: {err}</div> : null}
+      {msg ? <div className="card muted">{msg}</div> : null}
       {closed ? <div className="card">This loan is closed. Further debits are stopped.</div> : null}
       {!closed && outstanding > 0 ? (
         <p className="muted">Repay the balance before closing the loan. Outstanding {formatINRFromPaise(outstanding)}.</p>
@@ -120,7 +126,59 @@ export function LoanLedgerPage() {
 
       {closed ? null : (
         <div className="card">
+          <div className="card-title">Record installment payment</div>
+          <p className="muted" style={{ marginTop: 0 }}>
+            Use this when the borrower pays cash/UPI outside Autopay. Recording this payment skips or reduces Autopay
+            for the current installment.
+          </p>
+          <button
+            disabled={busyInstallment || installmentPayRupees <= 0}
+            onClick={async () => {
+              if (!loanId || installmentPayRupees <= 0) return;
+              setErr(null);
+              setMsg(null);
+              setBusyInstallment(true);
+              try {
+                const r = await request<{
+                  autopay_adjustment?: { adjusted?: number; remaining?: number } | null;
+                }>(`/loans/${loanId}/entries`, {
+                  method: "POST",
+                  body: JSON.stringify({
+                    entry_type: "repayment",
+                    amount_rupees: installmentPayRupees,
+                    occurred_on: todayISO(),
+                    note: "Manual installment"
+                  })
+                });
+                const rem = r.autopay_adjustment?.remaining;
+                setMsg(
+                  rem != null && rem <= 0
+                    ? "Installment recorded. Autopay for this period will be skipped."
+                    : rem != null
+                      ? `Installment recorded. Autopay will only collect the remaining ${formatINRFromPaise(rem)}.`
+                      : "Installment recorded."
+                );
+                await refresh();
+              } catch (e: unknown) {
+                setErr(e instanceof Error ? e.message : "failed");
+              } finally {
+                setBusyInstallment(false);
+              }
+            }}
+          >
+            {busyInstallment
+              ? "Saving…"
+              : `Record ${formatINRFromPaise(Math.round(installmentPayRupees * 100))} installment`}
+          </button>
+        </div>
+      )}
+
+      {closed ? null : (
+        <div className="card">
           <div className="card-title">Add entry</div>
+          <div className="muted" style={{ marginBottom: 8, fontSize: 13 }}>
+            Recording a repayment here also skips or reduces Autopay for that installment period.
+          </div>
           <div className="form-grid">
             <label>
               Type
@@ -165,8 +223,11 @@ export function LoanLedgerPage() {
           <button
             onClick={async () => {
               setErr(null);
+              setMsg(null);
               try {
-                await request(`/loans/${loanId}/entries`, {
+                const r = await request<{
+                  autopay_adjustment?: { adjusted?: number; remaining?: number } | null;
+                }>(`/loans/${loanId}/entries`, {
                   method: "POST",
                   body: JSON.stringify({
                     entry_type: form.entry_type,
@@ -176,6 +237,16 @@ export function LoanLedgerPage() {
                     note: form.note || undefined
                   })
                 });
+                if (form.entry_type === "repayment" && r.autopay_adjustment) {
+                  const rem = r.autopay_adjustment.remaining;
+                  setMsg(
+                    rem != null && rem <= 0
+                      ? "Repayment saved. Autopay for this period will be skipped."
+                      : rem != null
+                        ? `Repayment saved. Autopay will only collect the remaining ${formatINRFromPaise(rem)}.`
+                        : "Repayment saved."
+                  );
+                }
                 await refresh();
               } catch (e: unknown) {
                 setErr(e instanceof Error ? e.message : "failed");

@@ -18,6 +18,7 @@ import {
   startRazorpayMandateRegistration,
   syncRazorpayMandate
 } from "../razorpay/mandate.js";
+import { adjustQueuedAttemptsAfterManualRepayment } from "../collections/engine.js";
 
 const DateString = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 const Rupees = z.number().positive();
@@ -194,7 +195,11 @@ export function registerFeatureRoutes(app: Express) {
           [entry.id, loanId, actorId, JSON.stringify(entry)]
         );
         await client.query("commit");
-        res.status(201).json({ entry });
+        let autopay_adjustment: { adjusted: number; dueOn?: string; remaining?: number } | null = null;
+        if (b.entry_type === "repayment") {
+          autopay_adjustment = await adjustQueuedAttemptsAfterManualRepayment(loanId, b.occurred_on);
+        }
+        res.status(201).json({ entry, autopay_adjustment });
       } catch (e) {
         await client.query("rollback");
         throw e;
